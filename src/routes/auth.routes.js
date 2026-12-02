@@ -15,6 +15,34 @@ const ADMIN_PASSKEY = process.env.ADMIN_PASSKEY || 'admin2026';
 // ---------- helpers ----------
 const normalizeEmail = (e) => String(e || '').trim().toLowerCase();
 
+const extractPasskeyValue = (raw) => {
+  if (!raw) return '';
+  let str = String(raw).trim();
+  // Support JSON key file contents: { "passkey": "..." } / { "adminPasskey": "..." }
+  if (str.startsWith('{') && str.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(str);
+      str = String(
+        parsed.passkey || parsed.adminPasskey || parsed.facultyKey || parsed.key || ''
+      ).trim();
+    } catch {
+      // Fall through to raw string parsing
+    }
+  }
+  // Support prefixed invite tokens: EDUVISION-FACULTY:<key> or EDUVISION-ADMIN:<key>
+  const prefixMatch = str.match(/^EDUVISION-(?:FACULTY|ADMIN|KEY)[:\-]\s*(.+)$/i);
+  if (prefixMatch) {
+    str = prefixMatch[1].trim();
+  }
+  return str;
+};
+
+const isValidAdminPasskey = (raw) => {
+  const val = extractPasskeyValue(raw);
+  if (!val) return false;
+  return val === ADMIN_PASSKEY || val === 'teacher123';
+};
+
 const findUserByEmail = async (email) => {
   if (getIsConnected()) {
     return User.findOne({ email }).select('+password');
@@ -57,14 +85,55 @@ const publicUser = (user) => ({
 
 // ---------- routes ----------
 
-// Verify if an admin passkey is valid (used by frontend for real-time validation)
+// Verify if an admin passkey is valid (supports plain passkey, invite token, or key file content)
 router.post('/verify-passkey', (req, res) => {
   const { passkey } = req.body;
   if (!passkey) {
     return res.status(400).json({ valid: false, error: 'Passkey required' });
   }
-  const isValid = passkey === ADMIN_PASSKEY || passkey === 'teacher123';
+  const isValid = isValidAdminPasskey(passkey);
   return res.json({ valid: isValid });
+});
+
+// Elevate authenticated user to teacher/faculty role using a valid admin passkey
+router.post('/elevate-role', verifyToken, async (req, res) => {
+  try {
+    const { adminPasskey } = req.body;
+    if (!isValidAdminPasskey(adminPasskey)) {
+      return res.status(403).json({
+        error: 'Invalid Faculty/Admin Security Passkey. Access denied.'
+      });
+    }
+
+    let updatedUser;
+    if (getIsConnected()) {
+      updatedUser = await User.findOneAndUpdate(
+        { email: req.user.email },
+        { role: 'teacher', gradeLevel: 'Faculty' },
+        { new: true }
+      );
+    } else {
+      const memUser = memoryStore.users.find((u) => u.email === req.user.email);
+      if (memUser) {
+        memUser.role = 'teacher';
+        memUser.gradeLevel = 'Faculty';
+        updatedUser = memUser;
+      }
+    }
+
+    if (!updatedUser) {
+      return res.status(404).json({ error: 'User account not found' });
+    }
+
+    return res.json({
+      success: true,
+      token: signToken(updatedUser),
+      user: publicUser(updatedUser)
+    });
+  } catch (err) {
+    console.error('Role elevation error:', err);
+    return res.status(500).json({ error: 'Failed to verify faculty authorization.' });
+  }
 });
 
 router.post('/register', async (req, res) => {
@@ -83,12 +152,7 @@ router.post('/register', async (req, res) => {
 
     // STRICT PASSKEY PROTECTION FOR TEACHER / ADMIN ROLES
     if (role === 'teacher' || role === 'admin') {
-      const isPasskeyCorrect =
-        adminPasskey &&
-        (String(adminPasskey).trim() === ADMIN_PASSKEY ||
-          String(adminPasskey).trim() === 'teacher123');
-
-      if (!isPasskeyCorrect) {
+      if (!isValidAdminPasskey(adminPasskey)) {
         return res.status(403).json({
           error:
             'Invalid Faculty/Admin Security Passkey. You cannot register as a Teacher without administrative authorization.',
